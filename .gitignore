@@ -1,0 +1,13 @@
+# Kredensial & data (JANGAN masuk GitHub)
+.streamlit/secrets.toml
+*.json
+.env
+*.xlsx
+*.xlsm
+.gsheet_cache_*.pkl
+
+# File sampah Python
+__pycache__/
+.venv/
+venv/
+tes_koneksi.py
