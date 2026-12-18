@@ -742,8 +742,10 @@ def render_new_repeat(sdf, first_map, n_fallback=0, pel=None):
                   color_discrete_map={"New Customer": "#ff7f0e", "Repeat Customer": "#1f77b4"})
     fig.update_traces(hovertemplate="%{x|%b %Y}<br>%{y:,} customer<extra>%{fullData.name}</extra>")
     fig.update_xaxes(dtick="M1", tickformat="%b %Y")
-    fig.update_layout(margin=dict(l=10, r=10, t=50, b=10), height=400, xaxis_title=None,
-                      yaxis_title="Jumlah Customer", legend=dict(orientation="h", y=1.12, title=None))
+    fig.update_layout(margin=dict(l=10, r=10, t=50, b=60), height=420, xaxis_title=None,
+                  yaxis_title="Jumlah Customer",
+                  legend=dict(orientation="h", yanchor="top", y=-0.15,
+                               xanchor="center", x=0.5, title=None))
     show_fig(fig, key=f"trend_new_repeat_{grup}")
 
     with st.expander("Lihat tabel New vs Repeat per bulan"):
