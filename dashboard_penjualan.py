@@ -414,10 +414,10 @@ class GSheetError(Exception):
 # Kolom (nama baku) yang benar-benar dipakai dashboard -> kolom lain tidak diunduh (hemat waktu)
 GSHEET_NEEDED = {
     SHEET_SALES: {"Tanggal", "Nama Barang", "Kode", "Brand", "Kategori Barang", "QTY", "Total Harga",
-                  "Penjualan", "Pelanggan", "Kategori Pelanggan", "Kota"},
-    SHEET_DP: {"Pelanggan", "Kategori Pelanggan", "Kota", "QTY", "Omzet Exclude", "Keterangan"},
+                  "Penjualan", "Pelanggan", "Kategori Pelanggan", "Kota", "First Buy"},
+    SHEET_DP: {"Pelanggan", "Kategori Pelanggan", "Kota", "QTY", "Omzet Exclude", "Keterangan", "First Buy"},
     SHEET_PJ: {"Tanggal", "Kode", "Nama Barang", "QTY", "Penjualan", "Tipe Transaksi"},
-    SHEET_PEL: {"Pelanggan"},
+    SHEET_PEL: {"Pelanggan", "First Buy"},
 }
 
 
@@ -669,6 +669,101 @@ def render_map(df, omzet_col, omzet_label):
 
 
 # =============================================================================
+# NEW CUSTOMER vs REPEAT CUSTOMER
+# =============================================================================
+def build_first_buy(sales, dp, pel):
+    """Peta {nama pelanggan (normalisasi) -> tanggal pembelian pertama}.
+
+    Prioritas: kolom 'First Buy' (sheet SALES, PELANGGAN, DP). Pelanggan yang tidak punya
+    First Buy memakai tanggal transaksi pertamanya di sheet SALES sebagai cadangan.
+    Return: (Series, jumlah_pelanggan_cadangan)
+    """
+    parts = []
+    for d in (sales, pel, dp):
+        if d is not None and {"Pelanggan", "First Buy"}.issubset(d.columns):
+            t = pd.DataFrame({"k": norm_name(d["Pelanggan"]), "fb": d["First Buy"]})
+            parts.append(t.dropna(subset=["fb"]))
+    fb = (pd.concat(parts).groupby("k")["fb"].min() if parts
+          else pd.Series(dtype="datetime64[ns]"))
+
+    n_fallback = 0
+    if sales is not None and {"Pelanggan", "Tanggal"}.issubset(sales.columns):
+        t = pd.DataFrame({"k": norm_name(sales["Pelanggan"]), "fb": sales["Tanggal"]}).dropna(subset=["fb"])
+        first_trx = t.groupby("k")["fb"].min()
+        missing = first_trx.index.difference(fb.index)
+        n_fallback = len(missing)
+        fb = pd.concat([fb, first_trx.loc[missing]])
+    return fb, n_fallback
+
+
+def render_new_repeat(sdf, first_map, n_fallback=0, pel=None):
+    """Trend jumlah New Customer vs Repeat Customer per bulan (All Pelanggan / Pelanggan Industri)."""
+    st.subheader("Trend New Customer vs Repeat Customer")
+    if first_map is None or first_map.empty:
+        st.info("Data pembelian pertama (kolom First Buy) tidak ditemukan, chart tidak bisa dibuat.")
+        return
+
+    # Daftar pelanggan industri = sheet PELANGGAN, kolom Pelanggan
+    pel_set = set()
+    if pel is not None and "Pelanggan" in pel.columns:
+        pel_set = set(norm_name(pel["Pelanggan"].dropna())) - {"-", ""}
+
+    grup = st.radio("Kelompok pelanggan", ["All Pelanggan", "Pelanggan Industri"],
+                    horizontal=True, key="nr_group")
+    if grup == "Pelanggan Industri":
+        if not pel_set:
+            st.info(f"Daftar pelanggan industri tidak ditemukan (sheet {SHEET_PEL}, kolom Pelanggan).")
+            return
+        sdf = sdf[norm_name(sdf["Pelanggan"]).isin(pel_set)]
+        if sdf.empty:
+            st.warning("Tidak ada transaksi pelanggan industri untuk filter yang dipilih. Pastikan penulisan nama "
+                       f"di sheet {SHEET_PEL} sama dengan sheet {SHEET_SALES}.")
+            return
+
+    a = sdf[["Pelanggan", "Tanggal"]].copy()
+    a = a[a["Pelanggan"] != "-"]
+    a["k"] = norm_name(a["Pelanggan"])
+    a["Periode"] = a["Tanggal"].dt.to_period("M").dt.to_timestamp()
+    a = a.drop_duplicates(["k", "Periode"])                 # 1 pelanggan dihitung 1x per bulan
+    a["fb_bulan"] = a["k"].map(first_map).dt.to_period("M").dt.to_timestamp()
+    a = a.dropna(subset=["fb_bulan"])
+    if a.empty:
+        st.info("Tidak ada data pelanggan untuk filter yang dipilih.")
+        return
+
+    # Bulan First Buy == bulan transaksi -> New. Bulan transaksi setelahnya -> Repeat.
+    a["Tipe"] = np.where(a["fb_bulan"] >= a["Periode"], "New Customer", "Repeat Customer")
+    piv = (a.groupby(["Periode", "Tipe"])["k"].nunique().unstack(fill_value=0)
+             .reindex(columns=["New Customer", "Repeat Customer"], fill_value=0).sort_index())
+
+    long = piv.reset_index().melt(id_vars="Periode", var_name="Tipe", value_name="Jumlah Customer")
+    fig = px.line(long, x="Periode", y="Jumlah Customer", color="Tipe", markers=True,
+                  title=f"New vs Repeat Customer • {grup}",
+                  color_discrete_map={"New Customer": "#ff7f0e", "Repeat Customer": "#1f77b4"})
+    fig.update_traces(hovertemplate="%{x|%b %Y}<br>%{y:,} customer<extra>%{fullData.name}</extra>")
+    fig.update_xaxes(dtick="M1", tickformat="%b %Y")
+    fig.update_layout(margin=dict(l=10, r=10, t=50, b=10), height=400, xaxis_title=None,
+                      yaxis_title="Jumlah Customer", legend=dict(orientation="h", y=1.12, title=None))
+    show_fig(fig, key=f"trend_new_repeat_{grup}")
+
+    with st.expander("Lihat tabel New vs Repeat per bulan"):
+        tbl = piv.copy()
+        tbl["Total Customer Aktif"] = tbl.sum(axis=1)
+        tbl["% Repeat"] = tbl["Repeat Customer"] / tbl["Total Customer Aktif"].replace(0, np.nan) * 100
+        tbl.insert(0, "Bulan", tbl.index.strftime("%b %Y"))
+        show_df(tbl.reset_index(drop=True), column_config={
+            "% Repeat": st.column_config.NumberColumn(format="%.1f%%")})
+    cap = ("New = pelanggan yang bulan pembelian pertamanya (First Buy) sama dengan bulan tersebut • "
+           "Repeat = pelanggan aktif yang First Buy-nya di bulan sebelumnya.")
+    if grup == "Pelanggan Industri":
+        cap += f" Pelanggan industri = daftar di sheet {SHEET_PEL} ({fmt_idn(len(pel_set))} nama)."
+    if n_fallback:
+        cap += (f" ⚠️ {fmt_idn(n_fallback)} pelanggan tidak punya First Buy, sehingga memakai tanggal "
+                "transaksi pertama di sheet sales.")
+    st.caption(cap)
+
+
+# =============================================================================
 # HALAMAN 1 - REPORT ALL SALES
 # =============================================================================
 def recon_panel(pj, df, recon, filters_active):
@@ -704,7 +799,7 @@ def recon_panel(pj, df, recon, filters_active):
                    "Include PPN pada KPI adalah perkiraan (Penjualan × (1 + PPN)), bukan kolom Total Harga di sheet.")
 
 
-def page_report_all(pj, sales, omzet_type, recon=None):
+def page_report_all(pj, sales, omzet_type, recon=None, first_map=None, n_fallback=0, pel=None):
     """omzet_type: 'Include' atau 'Exclude'. pj sudah diproses build_pj()."""
     st.title("📈 Report All Sales")
     ocol, label = f"Omzet {omzet_type}", f"{omzet_type} PPN"
@@ -756,6 +851,13 @@ def page_report_all(pj, sales, omzet_type, recon=None):
                   labels={"Omzet": f"Omzet ({label})"})
     fig.update_layout(margin=dict(l=10, r=10, t=20, b=10), height=380)
     show_fig(fig, key="trend_omzet")
+
+    # ---- New vs Repeat Customer ----
+    if sdf is not None and not sdf.empty:
+        render_new_repeat(sdf, first_map, n_fallback, pel)
+    else:
+        st.info(f"Trend New vs Repeat Customer membutuhkan sheet {SHEET_SALES} "
+                "(tidak tersedia / kosong untuk filter ini).")
 
     # ---- Top SKU ----
     topn = st.slider("Jumlah Top SKU / Brand yang ditampilkan", 5, 30, 10)
@@ -1169,7 +1271,8 @@ def main():
     omzet_type = "Include" if omzet_col == "Total Harga" else "Exclude"
 
     if page == "Report All Sales":
-        page_report_all(pj, data["sales"], omzet_type, data.get("_recon"))
+        first_map, n_fallback = build_first_buy(data["sales"], data["dp"], data["pel"])
+        page_report_all(pj, data["sales"], omzet_type, data.get("_recon"), first_map, n_fallback, data["pel"])
     elif page == "Customer Industri":
         page_customer_industri(data["dp"], data["sales"], data["pel"], omzet_col, omzet_label)
     else:
